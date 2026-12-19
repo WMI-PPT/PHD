@@ -30,9 +30,10 @@ PILOT_NODULES = 10
 EXPERIMENT_ROOT = Path(r"H:\LIDC-IDRI-H1")
 STEP1_DIR = EXPERIMENT_ROOT / "step1"
 
-# 方案中的候选设置。裁剪尺寸是否足够由本轮试跑确认。
+# 固定 64 mm 立方体，以共识掩膜的三维包围盒中心为裁剪中心。
 VOI_SIZE = 64
 SPACING_MM = 1.0
+VOI_CENTER_METHOD = "consensus_bbox_midpoint"
 CONSENSUS_FRACTION = 0.50
 AIR_HU = -1024.0
 PREVIEW_WINDOW_HU = (-1000.0, 400.0)  # 仅用于 PNG，NPZ 保存原 HU。
@@ -82,12 +83,15 @@ class CtSeries:
 class Consensus:
     planes: dict
     offset_xy: np.ndarray
-    center_xyz: np.ndarray
     bounds_lo_xyz: np.ndarray
     bounds_hi_xyz: np.ndarray
     voxel_count: int
     votes_required: int
     touches_ct_edge: bool
+
+    @property
+    def center_xyz(self):
+        return (self.bounds_lo_xyz + self.bounds_hi_xyz) / 2
 
 
 def duration(seconds):
@@ -358,8 +362,6 @@ def build_consensus(ct, readers):
                     z[-1] + (z[-1] - z[-2]) / 2]
     spacing_xy = ct.spacing_yx[::-1]
     mask_planes = {}
-    weighted_center = np.zeros(3)
-    total_weight = 0.0
     voxel_count = 0
     bounds_lo = np.full(3, np.inf)
     bounds_hi = np.full(3, -np.inf)
@@ -373,9 +375,6 @@ def build_consensus(ct, readers):
         origin = ct.planes[plane].origin_xyz
         coordinates = np.column_stack((xx, yy)) + offset
         xy = origin[:2] + coordinates * spacing_xy
-        weight = len(xx) * (z_edges[plane + 1] - z_edges[plane])
-        weighted_center += np.r_[xy.mean(axis=0), origin[2]] * weight
-        total_weight += weight
         voxel_count += len(xx)
         bounds_lo = np.minimum(bounds_lo, np.r_[xy.min(axis=0) - spacing_xy / 2, z_edges[plane]])
         bounds_hi = np.maximum(bounds_hi, np.r_[xy.max(axis=0) + spacing_xy / 2, z_edges[plane + 1]])
@@ -386,8 +385,8 @@ def build_consensus(ct, readers):
         )
     if not mask_planes:
         raise InputError(f"Consensus mask is empty at {needed}/{len(readers)} votes")
-    return Consensus(mask_planes, offset, weighted_center / total_weight, bounds_lo, bounds_hi,
-                     voxel_count, needed, bool(touches_ct_edge))
+    return Consensus(mask_planes, offset, bounds_lo, bounds_hi, voxel_count, needed,
+                     bool(touches_ct_edge))
 
 
 def sample_ct_plane(ct, index, grid_x, grid_y):
@@ -402,9 +401,10 @@ def sample_ct_plane(ct, index, grid_x, grid_y):
 
 
 def crop_voi(ct, consensus):
+    center = consensus.center_xyz
     offsets = (np.arange(VOI_SIZE) - (VOI_SIZE - 1) / 2) * SPACING_MM
-    grid_x, grid_y = np.meshgrid(consensus.center_xyz[0] + offsets, consensus.center_xyz[1] + offsets)
-    out_z = consensus.center_xyz[2] + offsets
+    grid_x, grid_y = np.meshgrid(center[0] + offsets, center[1] + offsets)
+    out_z = center[2] + offsets
     shape = (VOI_SIZE, VOI_SIZE, VOI_SIZE)
     image = np.full(shape, AIR_HU, dtype=np.float32)
     mask = np.zeros(shape, dtype=np.uint8)
@@ -436,9 +436,9 @@ def crop_voi(ct, consensus):
                 order=0, mode="grid-constant", cval=0, prefilter=False,
             )
 
-    origin_lps = ct.direction @ (consensus.center_xyz + offsets[0])
-    patch_min = consensus.center_xyz - VOI_SIZE * SPACING_MM / 2
-    patch_max = consensus.center_xyz + VOI_SIZE * SPACING_MM / 2
+    origin_lps = ct.direction @ (center + offsets[0])
+    patch_min = center - VOI_SIZE * SPACING_MM / 2
+    patch_max = center + VOI_SIZE * SPACING_MM / 2
     flags = []
     if np.any(consensus.bounds_lo_xyz < patch_min - 1e-6) or np.any(consensus.bounds_hi_xyz > patch_max + 1e-6):
         flags.append("native_mask_extends_beyond_voi")
@@ -508,6 +508,7 @@ def extract_nodule(row, series, ct, xml, volume_dir, qc_dir):
         np.savez_compressed(file, image_hu=image, mask=mask, array_order="zyx",
                             spacing_xyz_mm=np.full(3, SPACING_MM), origin_lps_mm=origin_lps,
                             direction_lps=ct.direction, center_lps_mm=ct.direction @ consensus.center_xyz,
+                            crop_center_method=VOI_CENTER_METHOD,
                             nodule_id=row["nodule_id"], patient_id=row["patient_id"],
                             series_uid=row["series_uid"], label=np.uint8(int(row["label"])))
     save_overlay(qc_image, image, mask, row, flags)
@@ -576,7 +577,7 @@ def main():
 
     volume_dir.mkdir(parents=True, exist_ok=True)
     qc_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[2/3] 模式 {RUN_MODE}，候选尺寸 {VOI_SIZE}³，体素间距 {SPACING_MM:g} mm", flush=True)
+    print(f"[2/3] 模式 {RUN_MODE}，裁剪尺寸 {VOI_SIZE}³，体素间距 {SPACING_MM:g} mm，包围盒居中", flush=True)
     reports = run_extraction(selected, by_series, volume_dir, qc_dir)
 
     print("[3/3] 写出清单和汇总", flush=True)
@@ -591,6 +592,7 @@ def main():
         "status_counts": dict(Counter(row["status"] for row in reports)),
         "qc_flag_counts": dict(Counter(flag for row in reports for flag in row.get("qc_flags", "").split(" | ") if flag)),
         "shape_zyx": [VOI_SIZE] * 3, "spacing_xyz_mm": [SPACING_MM] * 3,
+        "crop_center_method": VOI_CENTER_METHOD,
         "consensus_fraction": CONSENSUS_FRACTION, "elapsed_seconds": round(monotonic() - started, 2),
     }
     with atomic_file(output / "summary.json", mode="w", encoding="utf-8") as handle:
