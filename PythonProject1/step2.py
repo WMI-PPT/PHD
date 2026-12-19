@@ -9,7 +9,7 @@ import json
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
@@ -28,6 +28,8 @@ from scipy.ndimage import binary_erosion, map_coordinates
 
 # 全量模式读取 nodules_h1.csv 的全部候选结节。改为 "pilot" 可再次试跑。
 RUN_MODE = "main"
+# 本次重新提取全部候选结节。需要仅补跑失败例时才设置为 True。
+RETRY_FAILED_ONLY = False
 PILOT_NODULES = 10
 EXPERIMENT_ROOT = Path(r"H:\LIDC-IDRI-H1")
 STEP1_DIR = EXPERIMENT_ROOT / "step1"
@@ -46,7 +48,7 @@ PROGRESS_INTERVAL_SECONDS = 5
 HEADER_TAGS = [
     "Modality", "ImageType", "PatientID", "StudyInstanceUID", "SeriesInstanceUID",
     "SOPInstanceUID", "ImagePositionPatient", "ImageOrientationPatient", "PixelSpacing",
-    "Rows", "Columns", "NumberOfFrames",
+    "Rows", "Columns", "NumberOfFrames", "AcquisitionNumber", "InstanceNumber",
 ]
 REPORT_FIELDS = [
     "patient_id", "study_uid", "series_uid", "nodule_id", "label", "median_malignancy",
@@ -54,6 +56,7 @@ REPORT_FIELDS = [
     "native_slice_spacing_median_mm", "native_max_gap_in_voi_mm", "native_mask_voxels",
     "resampled_mask_voxels", "native_mask_extent_xyz_mm", "padding_fraction",
     "status", "qc_flags", "detail", "volume_path", "qc_image_path",
+    "duplicate_ct_plane_choices_json",
     "image_sha256", "mask_sha256", "output_audit", "audit_detail", "pilot_comparison",
 ]
 
@@ -69,9 +72,20 @@ class Outline(NamedTuple):
     xml_z_mm: float
 
 
+class CtSlice(NamedTuple):
+    path: Path
+    sop_uid: str
+    acquisition_number: str
+    instance_number: str
+
+
 class Plane(NamedTuple):
-    files: tuple
+    sources: tuple
     origin_xyz: np.ndarray
+
+    @property
+    def files(self):
+        return tuple(source.path for source in self.sources)
 
 
 @dataclass
@@ -288,26 +302,64 @@ def load_ct_series(row):
             if not np.allclose(slices[uid][1], physical_xyz, atol=1e-4, rtol=0):
                 raise InputError("Duplicate DICOM slice UID with conflicting physical positions")
             continue
-        slices[uid] = (path, physical_xyz)
+        acquisition = ds.get("AcquisitionNumber")
+        instance = ds.get("InstanceNumber")
+        source = CtSlice(path, uid, "" if acquisition is None else str(acquisition).strip(),
+                         "" if instance is None else str(instance).strip())
+        slices[uid] = (source, physical_xyz)
 
     if len(slices) != int(row["slice_count"]) or len(slices) < 2:
         raise InputError(f"Expected {row['slice_count']} slices from step 1, found {len(slices)}")
 
     planes = []
     uid_to_plane = {}
-    for uid, (path, origin) in sorted(slices.items(), key=lambda item: (item[1][1][2], item[0])):
+    for uid, (source, origin) in sorted(slices.items(), key=lambda item: (item[1][1][2], item[0])):
         if planes and abs(planes[-1].origin_xyz[2] - origin[2]) < 1e-4:
             last = planes[-1]
             if not np.allclose(last.origin_xyz, origin, atol=1e-4, rtol=0):
                 raise InputError("Duplicate slice plane with conflicting in-plane origins")
-            planes[-1] = Plane(last.files + (path,), last.origin_xyz)
+            planes[-1] = Plane(last.sources + (source,), last.origin_xyz)
         else:
-            planes.append(Plane((path,), origin))
+            planes.append(Plane((source,), origin))
         uid_to_plane[uid] = len(planes) - 1
     if len(planes) < 2:
         raise InputError("Fewer than two distinct physical slice positions")
     positions = np.array([plane.origin_xyz[2] for plane in planes])
     return CtSeries(planes, uid_to_plane, direction, reference_spacing, reference_shape, positions)
+
+
+def resolve_duplicate_planes(ct, readers):
+    duplicates = [index for index, plane in enumerate(ct.planes) if len(plane.sources) > 1]
+    if not duplicates:
+        return ct, []
+
+    roi_uids = {outline.sop_uid for reader in readers for outline in reader}
+    referenced_planes = {ct.uid_to_plane[uid] for uid in roi_uids if uid in ct.uid_to_plane}
+    acquisitions = {source.acquisition_number for index in referenced_planes
+                    for source in ct.planes[index].sources if source.sop_uid in roi_uids}
+    planes = list(ct.planes)
+    choices = []
+    for index in duplicates:
+        plane = planes[index]
+        candidates = [source for source in plane.sources if source.sop_uid in roi_uids]
+        reason = "referenced_by_xml"
+        if not candidates and len(acquisitions) == 1 and "" not in acquisitions:
+            candidates = [source for source in plane.sources if source.acquisition_number in acquisitions]
+            reason = "matches_xml_referenced_acquisition"
+        if len(candidates) != 1:
+            # The decoder can still accept identical pixels and reports genuinely unresolved conflicts.
+            continue
+        chosen = candidates[0]
+        planes[index] = Plane((chosen,), plane.origin_xyz)
+        choices.append({
+            "slice_position_mm": round(float(plane.origin_xyz[2]), 6),
+            "selected_sop_uid": chosen.sop_uid,
+            "selected_acquisition_number": chosen.acquisition_number,
+            "selected_instance_number": chosen.instance_number,
+            "other_sop_uids": [source.sop_uid for source in plane.sources if source != chosen],
+            "reason": reason,
+        })
+    return replace(ct, planes=planes), choices
 
 
 @lru_cache(maxsize=24)
@@ -514,6 +566,7 @@ def array_sha256(array):
 
 def extract_nodule(row, series, ct, xml, volume_dir, qc_dir):
     readers = list(reader_outlines(row, xml))
+    ct, duplicate_choices = resolve_duplicate_planes(ct, readers)
     consensus = build_consensus(ct, readers)
     image, mask, origin_lps, flags, padding, native_spacing, max_gap = crop_voi(ct, consensus)
     volume = volume_dir / f"{row['nodule_id']}.npz"
@@ -537,6 +590,7 @@ def extract_nodule(row, series, ct, xml, volume_dir, qc_dir):
         "native_mask_extent_xyz_mm": json.dumps(np.round(consensus.bounds_hi_xyz - consensus.bounds_lo_xyz, 3).tolist()),
         "padding_fraction": round(padding, 6), "status": "flagged_for_review" if flags else "awaiting_visual_review",
         "qc_flags": " | ".join(flags), "volume_path": str(volume), "qc_image_path": str(qc_image),
+        "duplicate_ct_plane_choices_json": json.dumps(duplicate_choices),
         "image_sha256": array_sha256(image), "mask_sha256": array_sha256(mask),
     }
 
@@ -660,7 +714,7 @@ def audit_saved_case(report, candidate, volume_dir, qc_dir, pilot_path):
         if array_sha256(image) != report["image_sha256"] or array_sha256(mask) != report["mask_sha256"]:
             raise InputError("HU or mask values differ from the arrays produced during extraction")
         n_mask = int(mask.sum())
-        if n_mask != report["resampled_mask_voxels"] or (n_mask == 0) != ("empty_resampled_mask" in flags):
+        if n_mask != int(report["resampled_mask_voxels"]) or (n_mask == 0) != ("empty_resampled_mask" in flags):
             raise InputError("Mask voxel count or empty-mask flag is inconsistent")
         touches_voi = any(mask.take(index, axis=axis).any() for axis in (0, 1, 2) for index in (0, -1))
         if touches_voi != ("mask_touches_voi_boundary" in flags):
@@ -700,6 +754,7 @@ def audit_outputs(reports, selected, volume_dir, qc_dir):
         print(f"[3/4] 找到 {len(pilot)} 个同配置的试跑体积可供对照", flush=True)
     for row in track(reports, "[3/4] 回读并核对 VOI、掩膜和叠加图", "个结节"):
         row["pilot_comparison"] = "not_available"
+        row["audit_detail"] = ""
         if row["status"] == "failed":
             row["output_audit"] = "not_generated"
             continue
@@ -722,6 +777,47 @@ def write_summary(path, summary):
         handle.write("\n")
 
 
+def load_retry_plan(output, selected, input_manifest, manifest_digest):
+    if RUN_MODE != "main" or not RETRY_FAILED_ONLY:
+        return selected, []
+    summary_path = output / "summary.json"
+    inventory_path = output / "voi_inventory.csv"
+    if not summary_path.exists() and not inventory_path.exists():
+        return selected, []
+    if not summary_path.is_file() or not inventory_path.is_file():
+        raise InputError("Previous results are incomplete. Set RETRY_FAILED_ONLY = False for a full extraction.")
+    previous = json.loads(summary_path.read_text(encoding="utf-8-sig"))
+    settings = {
+        "mode": RUN_MODE, "input_manifest": input_manifest, "planned_nodules": len(selected),
+        "shape_zyx": [VOI_SIZE] * 3, "spacing_xyz_mm": [SPACING_MM] * 3,
+        "crop_center_method": VOI_CENTER_METHOD, "consensus_fraction": CONSENSUS_FRACTION,
+    }
+    if (previous.get("run_state") not in {"finished", "finished_with_errors"}
+            or any(previous.get(key) != value for key, value in settings.items())
+            or previous.get("input_manifest_sha256", manifest_digest) != manifest_digest):
+        raise InputError("Previous results use a different input or configuration. Set RETRY_FAILED_ONLY = False for a full extraction.")
+
+    existing = read_csv(inventory_path)
+    expected = {row["nodule_id"]: row for row in selected}
+    if Counter(row["nodule_id"] for row in existing) != Counter(list(expected)):
+        raise InputError("Previous inventory differs from the H1 cohort. Set RETRY_FAILED_ONLY = False for a full extraction.")
+    todo_ids = set()
+    retained = []
+    for row in existing:
+        candidate = expected[row["nodule_id"]]
+        if any(row[key] != candidate[key] for key in (
+            "patient_id", "study_uid", "series_uid", "label", "median_malignancy", "n_valid_scores"
+        )):
+            raise InputError("Previous labels or identifiers differ. Set RETRY_FAILED_ONLY = False for a full extraction.")
+        if row["status"] == "failed" or row["output_audit"] != "passed":
+            todo_ids.add(row["nodule_id"])
+        else:
+            retained.append(row)
+    todo = [row for row in selected if row["nodule_id"] in todo_ids]
+    print(f"[1/4] 重新提取 {len(todo):,} 个结节，复用 {len(retained):,} 个已有结果，随后核对全量文件", flush=True)
+    return todo, retained
+
+
 def main():
     started = monotonic()
     if RUN_MODE not in ("pilot", "main") or PILOT_NODULES < 1:
@@ -738,14 +834,20 @@ def main():
         print(f"[1/4] 从 H1 清单载入 {len(candidates):,} 个候选结节", flush=True)
         selected = candidates
 
+    manifest_path = STEP1_DIR / "nodules_h1.csv"
+    input_manifest = str(manifest_path)
+    manifest_digest = sha256(manifest_path.read_bytes()).hexdigest()
+    todo, retained = load_retry_plan(output, selected, input_manifest, manifest_digest)
+    if RUN_MODE == "main" and not RETRY_FAILED_ONLY:
+        print(f"[1/4] 全量重提取 {len(todo):,} 个结节，随后逐例核对输出文件", flush=True)
     volume_dir.mkdir(parents=True, exist_ok=True)
     qc_dir.mkdir(parents=True, exist_ok=True)
     summary_path = output / "summary.json"
-    input_manifest = str(STEP1_DIR / "nodules_h1.csv")
     write_summary(summary_path, {"run_state": "in_progress", "mode": RUN_MODE,
                                  "input_manifest": input_manifest, "planned_nodules": len(selected)})
     print(f"[2/4] 模式 {RUN_MODE}，裁剪尺寸 {VOI_SIZE}³，体素间距 {SPACING_MM:g} mm，包围盒居中", flush=True)
-    reports = run_extraction(selected, by_series, volume_dir, qc_dir)
+    reports = retained + run_extraction(todo, by_series, volume_dir, qc_dir)
+    reports.sort(key=lambda row: (row["study_uid"], row["series_uid"], row["nodule_id"]))
     pilot_status = audit_outputs(reports, selected, volume_dir, qc_dir)
 
     print("[4/4] 写出清单和核对汇总", flush=True)
@@ -761,6 +863,8 @@ def main():
     summary = {
         "run_state": "finished_with_errors" if audit_failed or extraction_failed else "finished",
         "mode": RUN_MODE, "input_manifest": input_manifest, "planned_nodules": len(selected),
+        "input_manifest_sha256": manifest_digest,
+        "extraction_attempted_this_run": len(todo), "reused_extraction_rows": len(retained),
         "sampled_nodules": len(reports), "sampled_patients": len({row["patient_id"] for row in reports}),
         "extracted_nodules": len(volumes),
         "label_counts": dict(Counter(row["label"] for row in reports)),
@@ -772,6 +876,9 @@ def main():
         "pilot_reference_status": pilot_status,
         "pilot_comparison_counts": dict(Counter(row["pilot_comparison"] for row in reports)),
         "qc_flag_counts": dict(Counter(flag for row in reports for flag in row.get("qc_flags", "").split(" | ") if flag)),
+        "nodules_with_duplicate_ct_plane_selection": sum(
+            bool(json.loads(row.get("duplicate_ct_plane_choices_json") or "[]")) for row in reports
+        ),
         "unreferenced_volume_files": len(set(volume_dir.glob("*.npz")) - volumes),
         "unreferenced_overlay_files": len(set(qc_dir.glob("*.png")) - overlays),
         "shape_zyx": [VOI_SIZE] * 3, "spacing_xyz_mm": [SPACING_MM] * 3,
