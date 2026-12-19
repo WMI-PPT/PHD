@@ -341,8 +341,8 @@ def positive_contour_points(nodule, slices):
 def read_annotations(path, root, slices, issues):
     annotations = []
     sessions = root.findall("readingsession")
-    if not 1 <= len(sessions) <= 4:
-        issues.append(("unexpected_reader_count", str(path), str(len(sessions))))
+    if not sessions:
+        issues.append(("unexpected_reader_count", str(path), "0 reading sessions"))
         return annotations
     for reader, session in enumerate(sessions, start=1):
         for xml_index, nodule in enumerate(session.findall("unblindedreadnodule"), start=1):
@@ -360,6 +360,15 @@ def read_annotations(path, root, slices, issues):
             if rating is None:
                 issues.append(("missing_or_invalid_malignancy", str(path), f"{reference}: {score!r}"))
             annotations.append(ReaderAnnotation(reader, xml_index, nodule_id, rating, points))
+
+    if len(sessions) > 4:
+        # 额外会话可能只有点标注。按提供可用结节轮廓的会话数做质控，保留原 XML 序号。
+        usable_readers = len({annotation.reader for annotation in annotations})
+        detail = f"{len(sessions)} XML sessions; {usable_readers} with usable nodule contours"
+        if usable_readers > 4:
+            issues.append(("unexpected_reader_count", str(path), detail))
+            return []
+        issues.append(("extra_reader_sessions_without_usable_contours", str(path), detail))
     return annotations
 
 
