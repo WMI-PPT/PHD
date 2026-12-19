@@ -11,11 +11,14 @@ import statistics
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from collections.abc import Sized
+from contextlib import ExitStack
 from hashlib import sha256
 from itertools import combinations
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from time import monotonic
 from typing import NamedTuple
+from zipfile import BadZipFile, ZipFile, ZipInfo
 
 import numpy as np
 import pydicom
@@ -24,13 +27,20 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 
-# 原始 LIDC-IDRI 数据从 F 盘读取。XML 单独解压时，修改 XML_ROOT。
+# 原始 LIDC-IDRI 数据从 F 盘读取。脚本同时查找独立 XML 和指定的 ZIP。
 DATA_ROOT = Path(r"F:\LIDC-IDRI")
 XML_ROOT = DATA_ROOT
+XML_ARCHIVE = DATA_ROOT / "LIDC-XML-only.zip"
 
 # 实验生成的数据和表格统一保存在 H 盘。本步骤将标签和审计表写入 step1。
 EXPERIMENT_ROOT = Path(r"H:\LIDC-IDRI-H1")
 OUTPUT_DIR = EXPERIMENT_ROOT / "step1"
+ANNOTATIONS_DIR = OUTPUT_DIR / "annotations"
+
+# TCIA 公布了 LIDC-IDRI-0101 的修订 XML，原版也保存在同一个压缩包中。
+TCIA_CORRECTION_PATIENT = "LIDC-IDRI-0101"
+TCIA_CORRECTION_NAME = "161-resubmitted-correction-3-9-12.xml"
+XML_READ_ERRORS = (OSError, ET.ParseError, LookupError, BadZipFile, RuntimeError)
 
 # 长任务每约 5 秒报告一次进度，阶段开始和结束时也会打印。
 PROGRESS_INTERVAL_SECONDS = 5
@@ -45,10 +55,10 @@ DICOM_TAGS = [
 SERIES_FIELDS = [
     "patient_id", "study_uid", "series_uid", "slice_count", "dicom_dirs_json",
     "slice_thickness_mm", "pixel_spacing_mm_json", "manufacturer",
-    "scanner_model", "reconstruction_kernel", "xml_path", "status",
+    "scanner_model", "reconstruction_kernel", "xml_path", "xml_source", "status",
 ]
 NODULE_FIELDS = [
-    "patient_id", "study_uid", "series_uid", "nodule_id", "xml_path",
+    "patient_id", "study_uid", "series_uid", "nodule_id", "xml_path", "xml_source",
     "n_readers", "n_valid_scores", "ratings_json", "reader_annotations_json",
     "median_malignancy", "label", "label_name", "main_h1", "sensitivity_ge2",
     "boundary_half_score", "cross_class_disagreement", "cluster_tolerance_mm",
@@ -71,6 +81,24 @@ class ReaderAnnotation(NamedTuple):
     xml_id: str
     rating: int | None
     points_mm: np.ndarray
+
+
+class XmlSource(NamedTuple):
+    path: Path
+    member: ZipInfo | None = None
+
+    @property
+    def description(self):
+        return str(self.path) if self.member is None else f"{self.path}!/{self.member.filename}"
+
+    @property
+    def name(self):
+        return self.path.name if self.member is None else self.member.filename.rsplit("/", 1)[-1]
+
+    def read(self, archive):
+        if self.member is None:
+            return self.path.read_bytes()
+        return archive.read(self.member)
 
 
 def format_duration(seconds):
@@ -119,7 +147,7 @@ def files_below(root, suffixes, issues):
 
 def index_ct(paths, issues):
     scans = {}
-    for path in track(paths, "[2/5] 读取 CT 文件头", "个文件"):
+    for path in track(paths, "[3/5] 读取 CT 文件头", "个文件"):
         try:
             ds = pydicom.dcmread(path, stop_before_pixels=True, specific_tags=DICOM_TAGS)
         except InvalidDicomError as error:
@@ -194,31 +222,90 @@ def index_ct(paths, issues):
     return scans
 
 
-def xml_index(paths, issues):
-    annotations_by_series = defaultdict(dict)
-    for path in track(paths, "[3/5] 解析 XML 标注", "个文件"):
+def parse_xml(content):
+    root = ET.fromstring(content)
+    for element in root.iter():
+        element.tag = element.tag.rsplit("}", 1)[-1].lower()
+    return root
+
+
+def xml_index(paths, archive, issues):
+    annotations_by_series = defaultdict(list)
+    sources = [XmlSource(path) for path in paths]
+    if archive is not None:
+        sources.extend(
+            XmlSource(XML_ARCHIVE, entry)
+            for entry in archive.infolist()
+            if not entry.is_dir() and entry.filename.lower().endswith(".xml")
+        )
+    for source in track(sources, "[2/5] 解析独立 XML 和 ZIP 标注", "个文件"):
         try:
-            source = path.read_bytes()
-            root = ET.fromstring(source)
-            for element in root.iter():
-                element.tag = element.tag.rsplit("}", 1)[-1].lower()
-        except (OSError, ET.ParseError, LookupError) as error:
-            issues.append(("xml_read_error", str(path), str(error)))
+            root = parse_xml(source.read(archive))
+        except XML_READ_ERRORS as error:
+            issues.append(("xml_read_error", source.description, str(error)))
             continue
         if root.tag != "lidcreadmessage" and root.find("readingsession") is None:
             continue  # Ignore unrelated XML files.
         study = root.findtext("responseheader/studyinstanceuid", "").strip()
         series = root.findtext("responseheader/seriesinstanceuid", "").strip()
         if not study or not series:
-            issues.append(("missing_xml_series_uid", str(path), ""))
+            issues.append(("missing_xml_series_uid", source.description, ""))
             continue
-        versions = annotations_by_series[study, series]
-        digest = sha256(source).hexdigest()
-        if digest in versions:
-            issues.append(("duplicate_xml_copy", str(path), str(versions[digest][0])))
-            continue
-        versions[digest] = (path, root)
+        annotations_by_series[study, series].append(source)
     return annotations_by_series
+
+
+def reader_nodule_content(root):
+    # Compare the per-reader nodule records used by this pipeline. Response
+    # metadata can differ across XML copies while ratings and contours match.
+    return tuple(
+        tuple(
+            ET.canonicalize(ET.tostring(nodule, encoding="unicode"), strip_text=True)
+            for nodule in session.findall("unblindedreadnodule")
+        )
+        for session in root.findall("readingsession")
+    )
+
+
+def select_xml(sources, patient_id, archive, issues):
+    if patient_id == TCIA_CORRECTION_PATIENT:
+        corrected = [source for source in sources if source.name.lower() == TCIA_CORRECTION_NAME]
+        if corrected and len(corrected) < len(sources):
+            issues.append(("tcia_corrected_xml_selected", corrected[0].description, patient_id))
+            sources = corrected
+
+    selected, *alternatives = sources
+    content = selected.read(archive)
+    root = parse_xml(content)
+    if alternatives:
+        expected = reader_nodule_content(root)
+        for source in alternatives:
+            other_content = source.read(archive)
+            if other_content != content and reader_nodule_content(parse_xml(other_content)) != expected:
+                return None
+        for source in alternatives:
+            issues.append(("duplicate_xml_annotation", source.description, selected.description))
+    return selected, content, root
+
+
+def save_selected_xml(source, content):
+    if source.member is None:
+        return source.path
+    # A content-based filename avoids collisions and keeps archive paths out of H:.
+    ANNOTATIONS_DIR.mkdir(parents=True, exist_ok=True)
+    path = ANNOTATIONS_DIR / f"{sha256(content).hexdigest()}.xml"
+    if path.is_file() and path.read_bytes() == content:
+        return path
+    staged = None
+    try:
+        with NamedTemporaryFile(dir=ANNOTATIONS_DIR, suffix=".tmp", delete=False) as handle:
+            staged = Path(handle.name)
+            handle.write(content)
+        staged.replace(path)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+    return path
 
 
 def positive_contour_points(nodule, slices):
@@ -291,7 +378,7 @@ def cluster_annotations(annotations, tolerance_mm):
         yield [annotations[i] for i in indices], bool(chained)
 
 
-def nodule_rows(key, scan, xml_path, root, issues):
+def nodule_rows(key, scan, xml_path, xml_source, root, issues):
     study, series = key
     annotations = read_annotations(xml_path, root, scan["slices"], issues)
     if not annotations:
@@ -324,7 +411,7 @@ def nodule_rows(key, scan, xml_path, root, issues):
 
         yield {
             "patient_id": scan["patient"], "study_uid": study, "series_uid": series,
-            "nodule_id": nodule_id, "xml_path": str(xml_path),
+            "nodule_id": nodule_id, "xml_path": str(xml_path), "xml_source": xml_source,
             "n_readers": len(readers), "n_valid_scores": len(ratings),
             "ratings_json": json.dumps(ratings), "reader_annotations_json": json.dumps(references),
             "median_malignancy": median, "label": label,
@@ -342,6 +429,50 @@ def write_csv(name, fields, rows):
         writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
         writer.writerows(rows)
+
+
+def build_inventory(scans, xmls, archive, issues):
+    for key in xmls.keys() - scans.keys():
+        for source in xmls[key]:
+            issues.append(("xml_without_matching_ct_series", source.description, key[1]))
+
+    inventory, nodules = [], []
+    for key, scan in track(sorted(scans.items()), "[4/5] 匹配 CT、归并结节并生成标签", "个 CT 序列"):
+        versions = xmls.get(key, [])
+        xml_source = " | ".join(source.description for source in versions)
+        xml_path = ""
+        if scan["conflict"]:
+            status = "ct_header_conflict"
+        elif not versions:
+            status = "no_matching_xml"
+        else:
+            try:
+                selection = select_xml(versions, scan["patient"], archive, issues)
+            except XML_READ_ERRORS as error:
+                status = "xml_read_error"
+                issues.append((status, xml_source, str(error)))
+            else:
+                if selection is None:
+                    status = "multiple_xml_versions"
+                    issues.append((status, xml_source, key[1]))
+                else:
+                    source, content, root = selection
+                    xml_path = str(save_selected_xml(source, content))
+                    xml_source = source.description
+                    rows = list(nodule_rows(key, scan, xml_path, xml_source, root, issues))
+                    nodules.extend(rows)
+                    status = "indexed" if rows else "no_usable_contour_annotations"
+        slices = scan["slices"].values()
+        inventory.append({
+            "patient_id": scan["patient"], "study_uid": key[0], "series_uid": key[1],
+            "slice_count": len(slices), "dicom_dirs_json": json.dumps(sorted({str(s.path.parent) for s in slices})),
+            "slice_thickness_mm": scan["thickness"],
+            "pixel_spacing_mm_json": json.dumps(next(iter(slices)).spacing.tolist()),
+            "manufacturer": scan["manufacturer"], "scanner_model": scan["scanner"],
+            "reconstruction_kernel": scan["kernel"], "xml_path": xml_path,
+            "xml_source": xml_source, "status": status,
+        })
+    return inventory, nodules
 
 
 def main():
@@ -364,44 +495,32 @@ def main():
             dicom_paths.append(path)
     if not xml_in_data_root:
         xml_paths = list(files_below(XML_ROOT, {".xml"}, issues))
-    print(f"[1/5] 找到 {len(dicom_paths):,} 个 DICOM 候选文件和 {len(xml_paths):,} 个 XML 文件", flush=True)
+    print(f"[1/5] 找到 {len(dicom_paths):,} 个 DICOM 候选文件和 {len(xml_paths):,} 个独立 XML", flush=True)
 
-    scans = index_ct(dicom_paths, issues)
-    del dicom_paths
-    xmls = xml_index(xml_paths, issues)
-    for key in xmls.keys() - scans.keys():
-        for path, _ in xmls[key].values():
-            issues.append(("xml_without_matching_ct_series", str(path), key[1]))
+    with ExitStack() as stack:
+        archive = None
+        if XML_ARCHIVE.is_file():
+            try:
+                archive = stack.enter_context(ZipFile(XML_ARCHIVE))
+                print(f"[2/5] 读取 XML 压缩包 {XML_ARCHIVE}", flush=True)
+            except (OSError, BadZipFile) as error:
+                issues.append(("xml_archive_read_error", str(XML_ARCHIVE), str(error)))
+                print(f"[2/5] 无法打开 {XML_ARCHIVE}：{error}", flush=True)
+        xmls = xml_index(xml_paths, archive, issues)
+        if not xmls:
+            raise SystemExit(f"没有找到可用的 LIDC XML。请检查 XML_ROOT={XML_ROOT} 和 XML_ARCHIVE={XML_ARCHIVE}")
+        print(f"[2/5] XML 中识别到 {len(xmls):,} 个序列，开始扫描影像文件头", flush=True)
 
-    inventory, nodules = [], []
-    for key, scan in track(sorted(scans.items()), "[4/5] 匹配 CT、归并结节并生成标签", "个 CT 序列"):
-        versions = xmls.get(key, {})
-        paths = [str(path) for path, _ in versions.values()]
-        if scan["conflict"]:
-            status = "ct_header_conflict"
-        elif not versions:
-            status = "no_matching_xml"
-        elif len(versions) > 1:
-            status = "multiple_xml_versions"
-            issues.append((status, " | ".join(paths), key[1]))
-        else:
-            path, root = next(iter(versions.values()))
-            rows = list(nodule_rows(key, scan, path, root, issues))
-            nodules.extend(rows)
-            status = "indexed" if rows else "no_usable_contour_annotations"
-        slices = scan["slices"].values()
-        inventory.append({
-            "patient_id": scan["patient"], "study_uid": key[0], "series_uid": key[1],
-            "slice_count": len(slices), "dicom_dirs_json": json.dumps(sorted({str(s.path.parent) for s in slices})),
-            "slice_thickness_mm": scan["thickness"],
-            "pixel_spacing_mm_json": json.dumps(next(iter(slices)).spacing.tolist()),
-            "manufacturer": scan["manufacturer"], "scanner_model": scan["scanner"],
-            "reconstruction_kernel": scan["kernel"], "xml_path": " | ".join(paths), "status": status,
-        })
+        scans = index_ct(dicom_paths, issues)
+        del dicom_paths
+        inventory, nodules = build_inventory(scans, xmls, archive, issues)
 
     h1 = [row for row in nodules if row["main_h1"]]
     summary = {
         "data_root": str(DATA_ROOT), "xml_root": str(XML_ROOT),
+        "xml_archive": str(XML_ARCHIVE) if archive is not None else None,
+        "xml_series_indexed": len(xmls),
+        "ct_series_with_xml_uid_match": len(scans.keys() & xmls.keys()),
         "label_rule": "at least 3 valid reader ratings with usable contours; median <3 -> 0; >3 -> 1; =3 excluded",
         "ct_patients_indexed": len({row["patient_id"] for row in inventory}),
         "ct_series_status": dict(Counter(row["status"] for row in inventory)),
@@ -430,9 +549,7 @@ def main():
     (OUTPUT_DIR / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2))
     print(f"全部完成，总用时 {format_duration(monotonic() - started)}。结果目录 {OUTPUT_DIR}", flush=True)
-    if not xmls:
-        print("No LIDC XML found. Extract the TCIA XML files and set XML_ROOT to that folder.")
-    elif not h1:
+    if not h1:
         print("No H1 candidates. Check series_inventory.csv and issues.csv before proceeding.")
 
 
