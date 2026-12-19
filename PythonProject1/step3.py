@@ -1,4 +1,4 @@
-"""Create and audit one patient-level train/validation/test assignment for H1.
+"""Create and audit a simple random patient-level split for H1.
 
 Run with the same PyCharm interpreter used for step 2. Requires NumPy.
 Only CSV and JSON manifests are written. CT and mask volumes stay in step 2.
@@ -22,13 +22,12 @@ EXPERIMENT_ROOT = Path(r"H:\LIDC-IDRI-H1")
 H1_MANIFEST = EXPERIMENT_ROOT / "step1" / "nodules_h1.csv"
 VOI_MANIFEST = EXPERIMENT_ROOT / "step2" / "main" / "voi_inventory.csv"
 VOI_SUMMARY = VOI_MANIFEST.with_name("summary.json")
-OUTPUT_DIR = EXPERIMENT_ROOT / "step3"
+OUTPUT_DIR = EXPERIMENT_ROOT / "step3_random"
 
 # 比例按患者数计算。固定种子和清单可重现同一划分。
 SPLITS = ("train", "val", "test")
 RATIO = (70, 15, 15)
 SEED = 42
-BALANCE_TRIALS = 300
 PROGRESS_INTERVAL_SECONDS = 5
 
 PATIENT_FIELDS = ["patient_id", "split", "n_nodules", "low_suspicion", "high_suspicion", "label_profile"]
@@ -147,58 +146,17 @@ def split_patient_counts(total):
     return counts
 
 
-def stratified_quotas(strata, totals):
-    quotas = [[len(group) * part // 100 for part in RATIO] for group in strata]
-    row_needs = [len(group) - sum(counts) for group, counts in zip(strata, quotas)]
-    split_needs = [target - sum(counts[col] for counts in quotas) for col, target in enumerate(totals)]
-    while any(row_needs):
-        strat, col = max(
-            ((i, j) for i, count in enumerate(row_needs) for j, needed in enumerate(split_needs)
-             if count > 0 and needed > 0),
-            key=lambda ij: len(strata[ij[0]]) * RATIO[ij[1]] - 100 * quotas[ij[0]][ij[1]],
-        )
-        quotas[strat][col] += 1
-        row_needs[strat] -= 1
-        split_needs[col] -= 1
-    return quotas
-
-
-def assign_patients(patients):
-    totals = split_patient_counts(len(patients))
-    profiles = ("low_only", "high_only", "mixed")
-    grouped = {profile: [] for profile in profiles}
-    for key in sorted(patients):
-        grouped[patient_profile(patients[key])].append(key)
-    strata = [grouped[profile] for profile in profiles]
-    quotas = stratified_quotas(strata, totals)
-    label_totals = {label: sum(count[label] for count in patients.values()) for label in ("0", "1")}
-    rng = random.Random(SEED)
-    best = None
-    best_score = float("inf")
-    for _ in progress(range(BALANCE_TRIALS), "[2/4] 按患者类别构成分层并平衡结节数", "次候选划分"):
-        assignment = {}
-        counts_by_split = [Counter() for _ in SPLITS]
-        for group, allocation in zip(strata, quotas):
-            shuffled = group[:]
-            rng.shuffle(shuffled)
-            start = 0
-            for col, (split, count) in enumerate(zip(SPLITS, allocation)):
-                for key in shuffled[start:start + count]:
-                    assignment[key] = split
-                    counts_by_split[col].update(patients[key])
-                start += count
-        if any(not counts[label] for counts in counts_by_split for label in ("0", "1")):
-            continue
-        score = 0.0
-        for col, counts in enumerate(counts_by_split):
-            for label, total in label_totals.items():
-                target = total * RATIO[col] / 100
-                score += (counts[label] - target) ** 2 / max(1.0, target)
-        if score < best_score:
-            best, best_score = assignment, score
-    if best is None:
-        raise InputError("No valid split with both labels in all three patient-level sets")
-    return best, dict(zip(SPLITS, totals))
+def assign_patients(patient_ids):
+    # 先排序以消除输入 CSV 的行顺序影响。划分只使用患者 ID。
+    shuffled = sorted(patient_ids)
+    goals = dict(zip(SPLITS, split_patient_counts(len(shuffled))))
+    random.Random(SEED).shuffle(shuffled)
+    assignment = {}
+    start = 0
+    for split, count in goals.items():
+        assignment.update((patient_id, split) for patient_id in shuffled[start:start + count])
+        start += count
+    return assignment, goals
 
 
 def write_split_tables(stage, fields, voi, patients, assignment):
@@ -289,8 +247,8 @@ def audit_written_split(stage, voi, patients, assignment, goals, expected_shape)
     for split, rows in per_split.items():
         split_patients = {patient_key(row) for row in rows}
         labels = Counter(row["label"] for row in rows)
-        if len(split_patients) != goals[split] or not labels["0"] or not labels["1"]:
-            issues.append({"type": "split_size_or_label_failure", "split": split})
+        if len(split_patients) != goals[split]:
+            issues.append({"type": "split_patient_count_mismatch", "split": split})
         sizes[split] = {
             "patients": len(split_patients), "nodules": len(rows),
             "low_suspicion": labels["0"], "high_suspicion": labels["1"],
@@ -308,14 +266,16 @@ def audit_written_split(stage, voi, patients, assignment, goals, expected_shape)
 
 def main():
     started = monotonic()
-    if len(RATIO) != len(SPLITS) or sum(RATIO) != 100 or min(RATIO) <= 0 or BALANCE_TRIALS <= 0:
-        raise SystemExit("Use positive integer split percentages totalling 100 and a positive BALANCE_TRIALS")
+    if len(RATIO) != len(SPLITS) or sum(RATIO) != 100 or min(RATIO) <= 0:
+        raise SystemExit("Use positive integer split percentages totalling 100")
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     audit_path = OUTPUT_DIR / "leakage_audit.json"
     write_json(audit_path, {"status": "in_progress"})
     try:
         fields, voi, patients, voi_summary, h1_digest, voi_digest = load_inputs()
-        assignment, goals = assign_patients(patients)
+        ratio_text = " / ".join(f"{part}%" for part in RATIO)
+        print(f"[2/4] 用随机种子 {SEED} 打乱患者 ID 并按 {ratio_text} 划分", flush=True)
+        assignment, goals = assign_patients(patients.keys())
         print("[3/4] 写出待审核的患者表和结节清单", flush=True)
         with TemporaryDirectory(prefix="split-check-", dir=OUTPUT_DIR) as directory:
             stage = Path(directory).resolve()
@@ -332,8 +292,7 @@ def main():
 
             summary = {
                 "status": "passed", "unit": "patient", "target_patient_percentages": dict(zip(SPLITS, RATIO)),
-                "seed": SEED, "balance_trials": BALANCE_TRIALS,
-                "stratification": "low-only, high-only, and mixed patient label profiles",
+                "seed": SEED, "split_method": "simple_random_patient_shuffle",
                 "input_h1_manifest": str(H1_MANIFEST), "input_h1_sha256": h1_digest,
                 "input_voi_manifest": str(VOI_MANIFEST), "input_voi_sha256": voi_digest,
                 "patients_total": len(patients), "nodules_total": len(voi), "splits": sizes,
