@@ -429,6 +429,45 @@ def save_roc(path, labels, probability, nodule_folds, auc, fold_results):
     plt.close(fig)
 
 
+def save_confusion_matrix(stem, labels, prediction, title):
+    matrix = confusion_matrix(labels, prediction, labels=[0, 1])
+    columns = ("true_label", "predicted_B", "predicted_M")
+    counts = [
+        {"true_label": name, "predicted_B": str(row[0]), "predicted_M": str(row[1])}
+        for name, row in zip(("B", "M"), matrix)
+    ]
+    csv_path = stem.with_suffix(".csv")
+    write_csv(csv_path, columns, counts)
+    header, readback = read_csv(csv_path)
+    if header != columns or readback != counts or matrix.sum() != len(labels):
+        raise ValueError(f"{csv_path.name} 混淆矩阵回读核对失败")
+
+    fig, axis = plt.subplots(figsize=(4.8, 4.4), layout="constrained")
+    maximum = max(1, int(matrix.max()))
+    axis.imshow(matrix, cmap="Blues", vmin=0, vmax=maximum, interpolation="nearest")
+    axis.set_xticks((0, 1), ("B (0)", "M (1)"))
+    axis.set_yticks((0, 1), ("B (0)", "M (1)"))
+    axis.set(xlabel="Predicted label", ylabel="True label", title=f"{title} (n = {len(labels)})")
+    for (row, column), count in np.ndenumerate(matrix):
+        color = "white" if count > 0.55 * maximum else "#18263b"
+        axis.text(column, row, str(count), ha="center", va="center", color=color, fontsize=18)
+    png_path = stem.with_suffix(".png")
+    fig.savefig(png_path, dpi=300, facecolor="white")
+    plt.close(fig)
+    with png_path.open("rb") as stream:
+        if stream.read(8) != bytes.fromhex("89504e470d0a1a0a"):
+            raise ValueError(f"{png_path.name} 未正确保存为 PNG")
+
+
+def save_cv_confusion_matrices(output, labels, prediction, nodule_folds):
+    save_confusion_matrix(output / "oof_confusion_matrix", labels, prediction, "Pooled OOF confusion matrix")
+    for fold in range(1, FOLDS + 1):
+        keep = nodule_folds == fold
+        stem = output / f"fold_{fold:02d}" / "confusion_matrix"
+        save_confusion_matrix(stem, labels[keep], prediction[keep], f"Fold {fold:02d} confusion matrix")
+    print(f"已保存 {FOLDS} 折和汇总折外混淆矩阵，每个矩阵包括 CSV 和 PNG。", flush=True)
+
+
 def verify_outputs(output, predictions, metrics, fold_results, patient_rows):
     tables = (
         ("oof_predictions.csv", PREDICTION_COLUMNS, predictions),
@@ -523,6 +562,7 @@ def main():
         write_csv(output / "fold_metrics.csv", tuple(fold_results[0]), fold_results)
         save_roc(output / "oof_roc.png", labels, probability, nodule_folds,
                  next(row for row in metrics if row["metric"] == "roc_auc"), fold_results)
+        save_cv_confusion_matrices(output, labels, prediction, nodule_folds)
         verify_outputs(output, predictions, metrics, fold_results, patient_rows)
         if sha256_file(SPLIT_DIR / "train.csv") != manifest_hash:
             raise ValueError("源训练清单在运行中发生变化")
