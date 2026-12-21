@@ -1,7 +1,7 @@
 r"""Extract and audit H1 nodule textures with PyRadiomics 3.1.0.
 
 PyCharm interpreter: D:\conda-envs\pyrad39\python.exe
-Run MODE = "pilot" first. After reviewing its audit, use MODE = "full".
+This file defaults to extracting all nodules from the audited patient split.
 The step 2 VOIs and step 3 split manifests are read-only inputs.
 """
 
@@ -29,7 +29,7 @@ except ImportError as exc:
     ) from exc
 
 
-MODE = "pilot"  # pilot：试提取训练集 20 例。full：按已审核的划分提取全部结节。
+MODE = "full"  # 按已审核的患者划分提取全部结节。
 PILOT_NODULES = 20
 EXPERIMENT_ROOT = Path(r"H:\LIDC-IDRI-H1")
 SPLIT_DIR = EXPERIMENT_ROOT / "step3_random"
