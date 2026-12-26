@@ -35,8 +35,10 @@ FOLDS=[1,2,3,4,5]
 RATIOS=[1.10,1.25,1.50,2.00]
 MAIN=1.25
 DEVICE="auto"    # 自动用 CUDA，无 CUDA 时用 CPU。显存不足可改为 "cpu"
-BATCH=4
-REPLAY_TOL=2e-5
+# 冻结参考 CT 复现补丁 v2。读取原 Step8 批量，保留其 CUDA 卷积精度。
+REPLAY_ATOL=1e-6
+REPLAY_RTOL=1e-6
+REPLAY_AUDIT=[]
 RULES=["nearest_volume","best_per_key"]
 KEYS=["texture","CT","volume","random"]
 TARGET="TGRA"
@@ -288,10 +290,12 @@ def ct_sim(d,train,fold,bank,held,run,conf,ck,device,start):
     check(bank_ct.shape==(len(bank),512) and np.allclose(normalize(bank_ct),bank_key,atol=2e-6,rtol=0),
           "第10步 CT 库检索键异常")
     vectors,probs=[],[]
+    batch=int(conf["batch_size"])
+    check(batch>0 and items["config"]["batch_size"]==batch, f"第 {fold} 折 batch_size 与历史配置不一致")
     order=held
-    for left in range(0,len(order),BATCH):
+    for left in range(0,len(order),batch):
         images=[]
-        for h in order[left:left+BATCH]:
+        for h in order[left:left+batch]:
             row=train.iloc[h]
             path=Path(row.volume_path)
             with np.load(path,allow_pickle=False) as arr:
@@ -308,6 +312,7 @@ def ct_sim(d,train,fold,bank,held,run,conf,ck,device,start):
                 image*=2./1400.
                 image-=1.
                 images.append(image)
+        # Step8/10 只在训练阶段使用 AMP，冻结前向与分类均采用原来的 float32 路径。
         vec=net(torch.from_numpy(np.stack(images)[:,None]).to(device))
         vectors.append(vec.float().cpu().numpy())
         probs.append(torch.sigmoid(net.classifier(vec).flatten().float()).cpu().numpy())
@@ -317,8 +322,20 @@ def ct_sim(d,train,fold,bank,held,run,conf,ck,device,start):
             total=int((d.heldout_fold<fold).sum())+done
             print(f"[2/5] 冻结 CT 编码器，折 {fold}/5，{done}/{len(order)}，总计 {total}/{len(d)}，"
                   f"已用 {elapsed:.1f} 秒，预计读取剩余 {elapsed*(len(d)-total)/total:.1f} 秒",flush=True)
-    err=float(np.abs(np.concatenate(probs)-d.encoder_oof.to_numpy()[held]).max())
-    check(err<=REPLAY_TOL,f"第 {fold} 折 Step8 概率无法复现，误差 {err:.8g}，请核查环境及历史权重")
+    expected=d.encoder_oof.to_numpy(dtype=np.float64)[held]
+    actual=np.concatenate(probs).astype(np.float64)
+    check(actual.shape==expected.shape and np.isfinite(actual).all() and np.isfinite(expected).all(),
+          f"第 {fold} 折 Step8 概率覆盖异常")
+    errors=np.abs(actual-expected)
+    worst=int(errors.argmax())
+    err=float(errors[worst])
+    passed=np.isclose(actual,expected,rtol=REPLAY_RTOL,atol=REPLAY_ATOL)
+    REPLAY_AUDIT.append(dict(fold=int(fold),heldout_nodules=len(held),batch=batch,
+                        max_error=err,mean_error=float(errors.mean()),failed=int((~passed).sum()),
+                        allclose=bool(passed.all())))
+    check(passed.all(),f"第 {fold} 折 Step8 复现失败 {int((~passed).sum())}/{len(held)}，"
+          f"最大误差 {err:.9g}，历史值 {expected[worst]:.10g}，复算 {actual[worst]:.10g}，"
+          f"batch={batch}，设备={device}，请检查 PyTorch/cuDNN 版本、TF32 环境变量和权重")
     ct=np.full((len(held),len(d)),np.nan,dtype=np.float32)
     ct[:,bank]=np.clip(normalize(np.concatenate(vectors)) @ bank_key.T,-1,1)
     return ct,err
@@ -777,15 +794,27 @@ def main():
         if device.type=="cuda":
             torch.backends.cudnn.benchmark=False
             torch.backends.cudnn.deterministic=True
-            torch.backends.cudnn.allow_tf32=False
+            # 第 8/10 步未关闭 cuDNN 的卷积 TF32。保持线性层的矩阵乘法使用 IEEE FP32。
+            torch.backends.cudnn.allow_tf32=True
             torch.backends.cuda.matmul.allow_tf32=False
-        report.update(device=str(device),batch=BATCH)
+        REPLAY_AUDIT.clear()
+        report.update(device=str(device),revision="v2_step8_precision",ct_replay=REPLAY_AUDIT,
+                      replay_atol=REPLAY_ATOL,replay_rtol=REPLAY_RTOL,
+                      cudnn_version=torch.backends.cudnn.version(),
+                      cudnn_tf32=bool(torch.backends.cudnn.allow_tf32) if device.type=="cuda" else None,
+                      matmul_tf32=bool(torch.backends.cuda.matmul.allow_tf32) if device.type=="cuda" else None,
+                      torch_tf32_env={key:os.environ.get(key) for key in ("NVIDIA_TF32_OVERRIDE","TORCH_ALLOW_TF32_CUBLAS_OVERRIDE")})
         print("[1/5] 核对 Step15-11 输入版本、Step10 CT 参考库和原五折清单，设备",device,flush=True)
         d,x,cols,train,versions,source,run,conf,ck,l1,l2=inputs()
+        report["batch"]=int(conf["batch_size"])
+        print(f"[1/5] Step8 历史批量 {report['batch']}，cuDNN TF32={report['cudnn_tf32']}，"
+              f"矩阵乘法 TF32={report['matmul_tf32']}，概率复核 atol=rtol=1e-6",flush=True)
         report.update(source=str(source),CT_reference=str(run),feature_columns=cols,
                       input_sha256={str(k):h for k,h in versions.items()})
         print("[2/5] 读取每折留出 CT，复现历史概率和近邻，建立同一候选库",flush=True)
         candidates,rows,links,bank,checks=run_retrieval(d,x,train,run,conf,ck,l1,l2,device,start)
+        check(len(REPLAY_AUDIT)==5 and all(v["allclose"] for v in REPLAY_AUDIT)
+              and sum(v["heldout_nodules"] for v in REPLAY_AUDIT)==len(d),"Step8 复核覆盖不足")
         cov=coverage(d,candidates)
         selected=cov[(cov.ratio_limit==MAIN)&(cov.fold==0)].iloc[0]
         print("[3/5] 主分析覆盖：")
