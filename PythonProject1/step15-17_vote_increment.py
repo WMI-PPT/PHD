@@ -56,7 +56,7 @@ def sha(path):
 
 
 def read(path):
-    return pd.read_csv(path, encoding="utf-8-sig", keep_default_na=False, float_precision="round_trip")
+    return pd.read_csv(path, encoding="utf-8-sig", keep_default_na=False)
 
 
 def load(path):
@@ -73,7 +73,7 @@ def save(out, name, data):
     df = pd.DataFrame(data).reset_index(drop=True)
     file = out/(name+".csv")
     df.to_csv(file, index=False, encoding="utf-8-sig", float_format="%.17g")
-    other = pd.read_csv(file, encoding="utf-8-sig", float_precision="round_trip")
+    other = pd.read_csv(file, encoding="utf-8-sig")
     check(df.shape==other.shape and list(df)==list(other), "表格结构异常 "+name)
     for k in df:
         if pd.api.types.is_numeric_dtype(df[k]):
