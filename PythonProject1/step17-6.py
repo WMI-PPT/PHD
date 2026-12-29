@@ -109,7 +109,7 @@ def save(out,name,rows):
     check(len(df)>0 and df.columns.is_unique,"空表或重复列 "+name)
     df.to_csv(file,index=False,encoding="utf-8-sig",float_format="%.17g")
     other=pd.read_csv(
-        file,encoding="utf-8-sig",float_precision="round_trip",dtype={c:str for c in df if not pd.api.types.is_numeric_dtype(df[c])})
+        file,encoding="utf-8-sig",dtype={c:str for c in df if not pd.api.types.is_numeric_dtype(df[c])})
     check(other.shape==df.shape and list(other)==list(df),"输出字段回读异常 "+name)
     for k in df:
         if pd.api.types.is_numeric_dtype(df[k]):
