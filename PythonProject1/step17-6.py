@@ -1,10 +1,6 @@
-
-"""Step17-6 | NLST501 冻结外部验证，单文件运行，使用 Step17-5 的 torch 环境。
-默认正式运行。自检模式 CHECK_ONLY=True：只核对输入和模型指纹，不运行网络。
-输入使用锁定时的第21步脚本副本、模型和五个训练检索库，无需复制其他项目源码。
-严格分析复用主分析的同一批预测。只在冻结预测后读取两张结果标签表。
-预定义主要指标：Brier(two_uniform) - Brier(gate_attention)，正值支持完整门控。
-所有评分基于医生影像可疑度。所有区间均按患者配对重抽样，保留其所有结节。
+"""Step17-6 修订版 | 正式运行。使用 Step17-5 的 torch 环境，直接运行本文件。
+每次写入新的时间戳目录。从头重新进行全量推理，严格分析复用主队列的预测。
+修正：回读审核按 nodule_id 定位记录，再按冻结表原列顺序逐字段精确比较。
 """
 import os
 for var in ("OMP_NUM_THREADS","MKL_NUM_THREADS","OPENBLAS_NUM_THREADS","NUMEXPR_NUM_THREADS"):
@@ -113,7 +109,7 @@ def save(out,name,rows):
     check(len(df)>0 and df.columns.is_unique,"空表或重复列 "+name)
     df.to_csv(file,index=False,encoding="utf-8-sig",float_format="%.17g")
     other=pd.read_csv(
-        file,encoding="utf-8-sig",dtype={c:str for c in df if not pd.api.types.is_numeric_dtype(df[c])})
+        file,encoding="utf-8-sig",float_precision="round_trip",dtype={c:str for c in df if not pd.api.types.is_numeric_dtype(df[c])})
     check(other.shape==df.shape and list(other)==list(df),"输出字段回读异常 "+name)
     for k in df:
         if pd.api.types.is_numeric_dtype(df[k]):
@@ -678,6 +674,35 @@ def evaluate_once(out,source,meta,scores):
     check(sha(out/"prediction_lock.json")==meta["prediction_lock_sha256"]
           and all(sha(out/name)==v for name,v in h.items()),"指标计算期间预测变化")
 
+
+def verify_frozen_rows(frozen,scored,cohort):
+    """两表均由 strings() 以文本读入。按 ID 配对，严格比较全部冻结列及其原始文本。"""
+    check(frozen.columns.is_unique and scored.columns.is_unique,"预测表列名重复 "+cohort)
+    check("nodule_id" in frozen and set(frozen.columns)<=set(scored.columns),
+          "评分表缺少冻结字段 "+cohort+" "+str(sorted(set(frozen.columns)-set(scored.columns))))
+    for frame in (frozen,scored):
+        check(frame.nodule_id.is_unique and frame.nodule_id.str.strip().ne("").all(),
+              "结节 ID 重复或为空 "+cohort)
+    missing=set(scored.nodule_id)-set(frozen.nodule_id)
+    check(not missing,"结节未出现在冻结表 "+cohort+" "+str(sorted(missing)[:3]))
+    if cohort=="primary":
+        check(set(scored.nodule_id)==set(frozen.nodule_id),"主分析未覆盖全部冻结病例")
+    # drop=False 保留 nodule_id 原列；reset_index(drop=True) 丢弃定位用的索引。
+    # 显式按原始列顺序投影，避免 reset_index() 将 nodule_id 插入首列。
+    cols=list(frozen.columns)
+    index=frozen.set_index("nodule_id",drop=False)
+    expected=index.loc[scored.nodule_id.tolist(),cols].reset_index(drop=True)
+    actual=scored.loc[:,cols].reset_index(drop=True)
+    if not actual.equals(expected):
+        delta=actual.ne(expected)
+        changed=delta.to_numpy().nonzero()
+        check(len(changed[0])>0,"回读字段类型或结构变化 "+cohort)
+        i,j=int(changed[0][0]),int(changed[1][0])
+        raise ValueError(f"{cohort} 冻结后预测表改变，结节 {actual.iloc[i]['nodule_id']}，"
+                         f"字段 {cols[j]}，原值 {expected.iat[i,j]!r}，读回 {actual.iat[i,j]!r}")
+    return len(actual)
+
+
 def validate_outputs(out,meta):
     frozen=strings(out/"frozen_predictions.csv")
     base=frozen.set_index("nodule_id")
@@ -695,7 +720,9 @@ def validate_outputs(out,meta):
         scored=strings(directory/"predictions.csv")
         check(len(scored)==meta[cohort+"_cohort"]["nodules"] and scored.nodule_id.is_unique,
               "最终预测数异常")
-        check(scored[list(frozen)].equals(base.loc[scored.nodule_id].reset_index()),"冻结后预测表改变")
+        matched=verify_frozen_rows(frozen,scored,cohort)
+        meta.setdefault("frozen_row_checks",{})[cohort]=dict(rows=matched,columns=len(frozen.columns),differences=0)
+        print(f"[6/6] {cohort} 逐字段核验通过：{matched} 行 × {len(frozen.columns)} 个冻结字段，差异 0。",flush=True)
         primary=strings(directory/"primary_comparison.csv")
         check(len(primary)==1 and len(strings(directory/"summary.csv"))==5,"模型报告缺失")
         for arm in ARMS:
@@ -752,7 +779,7 @@ def main():
     out=OUTPUT/datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     out.mkdir(parents=True,exist_ok=False)
     report=out/"audit.json"
-    print("Step17-6 | NLST501 外部验证。预计 GPU 约 2～12 分钟，CPU 可能更久。结果目录",out,flush=True)
+    print("Step17-6 修订版 | NLST501 外部验证。预计 GPU 约 2～12 分钟，CPU 可能更久。结果目录",out,flush=True)
     meta=dict(experiment="Step17-6",status="running",input_sha256={},script_sha256=sha(Path(__file__)),
               python=sys.version,torch=str(torch.__version__),numpy=np.__version__,sklearn=sklearn.__version__,
               pandas=pd.__version__,check_only=CHECK_ONLY,device_selection="frozen Step21",
